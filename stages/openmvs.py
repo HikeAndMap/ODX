@@ -5,6 +5,7 @@ from modules import io
 from modules import system
 from modules import context
 from modules import point_cloud
+from modules import pc_pieces
 from modules import types
 from modules.gpu import has_gpu
 from modules.utils import get_depthmap_resolution
@@ -275,6 +276,17 @@ class ODMOpenMVSStage(types.ODM_Stage):
                 else:
                     # Merge
                     fast_merge_ply(scene_ply_files, tree.openmvs_model)
+
+                # [PATCH17] where the pieces meet: odm_report/pc_pieces.gpkg (red join lines + piece outlines); a single piece
+                # was renamed to the whole point cloud above and has no joins
+                if len(scene_ply_files) == 1:
+                    log.INFO("[PATCH17] The point cloud came out as one piece: no joins")
+                else:
+                    try:
+                        pc_pieces.write_pieces(scene_ply_files, os.path.join(tree.odm_report, pc_pieces.PIECES_FILE),
+                                               reconstruction.georef if reconstruction.is_georeferenced() else None, log)
+                    except Exception as e:
+                        log.WARNING("[PATCH17] Cannot write the outlines of the point cloud pieces: %s" % str(e))
             else:
                 def skip_filtering():
                     # Just rename
