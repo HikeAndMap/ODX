@@ -22,7 +22,9 @@ build() {
     local commit=${1:-main}
     mkdir -p "$OUT"
     echo "Building texrecon of mvs-texturing $commit (log: $OUT/build.log)"
-    docker run --rm -v "$OUT:/out" ubuntu:24.04 bash -c "
+    # --network host: on our server a container on Docker's own network cannot reach the Ubuntu package server (port 80
+    # times out, 1 Dec 2026); with the server's network it can
+    docker run --rm --network host -v "$OUT:/out" ubuntu:24.04 bash -c "
         set -euo pipefail
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
