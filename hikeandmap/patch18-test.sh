@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# PATCH18 test on the server, before a node is built with it: texture patches kept as 8-bit and texture atlases written
+# PATCH18 test on the server, before a node is built with it: texture patches packed as 16-bit and texture atlases written
 # as soon as each is full (HikeAndMap/mvs-texturing). Two steps:
 #
 #   patch18-test.sh build [commit]        builds texrecon of HikeAndMap/mvs-texturing (default: main) in a throwaway
 #                                          Ubuntu 24.04 container - the system of our node image - into /root/patch18
 #                                          (15 to 20 minutes; the running nodes are not touched)
-#   patch18-test.sh ab <node> <task uuid> textures a finished task of that node twice with it, with PATCH18 and without
-#                                          (--no_patch18), in /tmp of the node, and compares them: the texture atlases
-#                                          pixel by pixel, the model files, the time and the memory of every step
+#   patch18-test.sh ab <node> <task uuid> textures a finished task of that node with it, in /tmp of the node: once to choose
+#                                          the photo of every face, then without PATCH18 (--no_patch18) and with it, both
+#                                          with that same choice (-L) - texrecon's own choice differs a little from run to
+#                                          run (its optimisation runs on 16 threads), which would hide what PATCH18 does.
+#                                          Then it compares the colour of every face (at its centre, in the atlas the
+#                                          model gives it), the time and the memory of every step.
 #
 # The task must have run its texturing stage on that node (its files are still there for 14 days). The nodes and their
-# tasks are not changed: the test binary and the two results stay in /tmp of the node (removed with "ab ... clean").
+# tasks are not changed: the test binary and the results stay in /tmp of the node (removed with "ab ... clean").
 set -euo pipefail
 
 OUT=/root/patch18
@@ -21,6 +24,7 @@ MVE_COMMIT=066ff646837ef3f95905af45406391f76d4b266d   # the MVE of ODX's SuperBu
 build() {
     local commit=${1:-main}
     mkdir -p "$OUT"
+    rm -f "$OUT/texrecon" "$OUT/commit"
     echo "Building texrecon of mvs-texturing $commit (log: $OUT/build.log)"
     # --network host: on our server a container on Docker's own network cannot reach the Ubuntu package server (port 80
     # times out, 1 Dec 2026); with the server's network it can
@@ -55,6 +59,7 @@ ab() {
     test -x "$OUT/texrecon" || { echo "Build it first: $0 build"; exit 1; }
     docker exec "$node" test -f "$task/odm_meshing/odm_25dmesh.ply" || { echo "$node has no 2.5D mesh for $uuid"; exit 1; }
 
+    docker exec "$node" rm -rf /tmp/patch18
     docker exec "$node" mkdir -p /tmp/patch18
     docker cp "$OUT/texrecon" "$node:/tmp/patch18/texrecon"
 
@@ -82,60 +87,93 @@ if cmd is None:
         if os.path.exists(path):
             cmd.append("%s=%s" % (opt, path))
     print("No texrecon line in task_output.txt: the command is put together from the task's files")
-for mode in ("on", "off"):
+if "--write_labeling" not in cmd:
+    cmd.append("--write_labeling")
+
+labeling = "/tmp/patch18/choice/odm_textured_model_geo_labeling.vec"
+# choice: the photo of every face, used by both runs after it; off / on: the same choice, without and with PATCH18
+for mode in ("choice", "off", "on"):
     out = "/tmp/patch18/" + mode
     os.makedirs(out, exist_ok=True)
     c = ["/tmp/patch18/texrecon"] + cmd[1:3] + [os.path.join(out, "odm_textured_model_geo")] + cmd[4:]
+    if mode != "choice":
+        c = [x for x in c if x != "--write_labeling"] + ["-L", labeling]
     if mode == "off":
         c.append("--no_patch18")
-    print("\n=== PATCH18 %s ===\n%s" % (mode, " ".join(shlex.quote(x) for x in c)), flush=True)
+    print("\n=== %s ===\n%s" % ({"choice": "the photo choice (with PATCH18)", "off": "PATCH18 off", "on": "PATCH18 on"}[mode],
+                                 " ".join(shlex.quote(x) for x in c)), flush=True)
     t = time.time()
     with open(os.path.join(out, "texrecon.log"), "w") as f:
         r = subprocess.run(c, stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, LD_LIBRARY_PATH="/code/SuperBuild/install/lib"))
     print("exit %d after %.0f s" % (r.returncode, time.time() - t))
-    for line in open(os.path.join(out, "texrecon.log"), errors="replace"):
+    if mode != "choice":
         # the marker written in two parts: update-node.sh reads the patch level from the highest bracketed marker in the
         # ODX code, scripts included, and this test must not raise it (the node gets PATCH18 only with the new texrecon)
-        if ("[PATCH" + "18]") in line or "[PATCH9] Step:" in line or "Whole texturing" in line:
-            print("  " + line.strip())
+        for line in open(os.path.join(out, "texrecon.log"), errors="replace"):
+            if ("[PATCH" + "18]") in line or "[PATCH9] Step:" in line or "Whole texturing" in line or "Loading labeling" in line:
+                print("  " + line.strip())
     if r.returncode != 0:
         print("texrecon failed: see " + os.path.join(out, "texrecon.log")); sys.exit(1)
+    if mode == "choice" and not os.path.exists(labeling):
+        print("No photo choice was written (" + labeling + ")"); sys.exit(1)
 PY
 
-    # the comparison: model files and every texture atlas pixel by pixel
+    # the comparison: the colour of every face, at its centre in its atlas
     docker exec -i "$node" python3 - <<'PY'
-import glob, hashlib, os
+import os
+from collections import defaultdict
 import cv2, numpy as np
-on, off = "/tmp/patch18/on", "/tmp/patch18/off"
-def md5(p):
-    return hashlib.md5(open(p, "rb").read()).hexdigest() if os.path.exists(p) else None
-print("\n=== Comparison (PATCH18 on against off) ===")
-for name in ("odm_textured_model_geo.obj", "odm_textured_model_geo.mtl", "odm_textured_model_geo_labeling_faces.bin"):
-    a, b = md5(os.path.join(on, name)), md5(os.path.join(off, name))
-    print("%-45s %s" % (name, "identical" if a and a == b else ("missing" if not a or not b else "DIFFERENT")))
-pa = sorted(glob.glob(os.path.join(on, "*_map_Kd.png")))
-pb = sorted(glob.glob(os.path.join(off, "*_map_Kd.png")))
-print("texture atlases: %d with PATCH18, %d without" % (len(pa), len(pb)))
-hist = np.zeros(256, np.int64)
-total = 0
-worst_file, worst = None, 0
-for a in pa:
-    b = os.path.join(off, os.path.basename(a))
-    ia, ib = cv2.imread(a, cv2.IMREAD_UNCHANGED), cv2.imread(b, cv2.IMREAD_UNCHANGED)
-    if ib is None or ia.shape != ib.shape:
-        print("  %s: not comparable (%s)" % (os.path.basename(a), "missing" if ib is None else "other size")); continue
-    d = np.abs(ia.astype(np.int16) - ib.astype(np.int16)).astype(np.int64)
-    hist += np.bincount(d.ravel(), minlength=256)[:256]
-    total += d.size
-    if d.max() > worst:
-        worst, worst_file = int(d.max()), os.path.basename(a)
-if total:
-    print("atlas values: %d compared; equal %.4f %%, off by 1 %.4f %%, off by 2 or more %.6f %% (%d values); largest %d%s" % (
-        total, 100.0 * hist[0] / total, 100.0 * hist[1] / total, 100.0 * hist[2:].sum() / total, int(hist[2:].sum()), worst,
-        " in " + worst_file if worst_file else ""))
+
+def face_colours(prefix):
+    """{(v1, v2, v3): (b, g, r)} - each face's colour at the centre of its texture coordinates, in the atlas of its material."""
+    folder = os.path.dirname(prefix)
+    maps = {}
+    name = None
+    for line in open(prefix + ".mtl"):
+        if line.startswith("newmtl "):
+            name = line.split()[1]
+        elif line.startswith("map_Kd ") and name:
+            maps[name] = os.path.join(folder, line.split(None, 1)[1].strip())
+    vt = []
+    by_material = defaultdict(list)
+    current = None
+    for line in open(prefix + ".obj"):
+        if line.startswith("vt "):
+            _, u, v = line.split()[:3]
+            vt.append((float(u), float(v)))
+        elif line.startswith("usemtl "):
+            current = line.split()[1]
+        elif line.startswith("f "):
+            vs, ts = [], []
+            for p in line.split()[1:4]:
+                a = p.split("/")
+                vs.append(int(a[0])); ts.append(int(a[1]))
+            u = (vt[ts[0] - 1][0] + vt[ts[1] - 1][0] + vt[ts[2] - 1][0]) / 3.0
+            v = (vt[ts[0] - 1][1] + vt[ts[1] - 1][1] + vt[ts[2] - 1][1]) / 3.0
+            by_material[current].append((tuple(vs), u, v))
+    colours = {}
+    for material, faces in by_material.items():
+        img = cv2.imread(maps[material], cv2.IMREAD_COLOR)
+        h, w = img.shape[:2]
+        for key, u, v in faces:
+            x = min(w - 1, max(0, int(u * w)))
+            y = min(h - 1, max(0, int((1.0 - v) * h)))
+            colours[key] = img[y, x].astype(np.int16)
+    return colours
+
+print("\n=== Comparison: the colour of every face, PATCH18 on against off (the same photo choice) ===")
+off = face_colours("/tmp/patch18/off/odm_textured_model_geo")
+on = face_colours("/tmp/patch18/on/odm_textured_model_geo")
+common = [k for k in off if k in on]
+print("faces: %d without PATCH18, %d with, %d in both" % (len(off), len(on), len(common)))
+diffs = np.array([int(np.abs(off[k] - on[k]).max()) for k in common])
+hist = np.bincount(diffs, minlength=256)
+n = len(diffs)
+print("largest channel difference per face: equal %.3f %%, 1 step %.3f %%, 2 steps %.4f %%, 3 or more %.5f %% (%d faces); largest %d" % (
+    100.0 * hist[0] / n, 100.0 * hist[1] / n, 100.0 * hist[2] / n, 100.0 * hist[3:].sum() / n, int(hist[3:].sum()), int(diffs.max())))
 PY
     echo
-    echo "The two results stay in $node:/tmp/patch18 (on, off); remove them with: $0 ab $node $uuid clean"
+    echo "The results stay in $node:/tmp/patch18 (choice, off, on); remove them with: $0 ab $node $uuid clean"
 }
 
 case "${1:-}" in
