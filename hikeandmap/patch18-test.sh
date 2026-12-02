@@ -8,7 +8,8 @@
 #   patch18-test.sh ab <node> <task uuid> textures a finished task of that node with it, in /tmp of the node: once to choose
 #                                          the photo of every face, then without PATCH18 (--no_patch18) and with it, both
 #                                          with that same choice (-L) - texrecon's own choice differs a little from run to
-#                                          run (its optimisation runs on 16 threads), which would hide what PATCH18 does.
+#                                          run (its optimisation runs on 16 threads), which would hide what PATCH18 does;
+#                                          and once more without PATCH18, as the yardstick of what two identical runs differ by.
 #                                          Then it compares the colour of every face (at its centre, in the atlas the
 #                                          model gives it), the time and the memory of every step.
 #
@@ -91,22 +92,24 @@ if "--write_labeling" not in cmd:
     cmd.append("--write_labeling")
 
 labeling = "/tmp/patch18/choice/odm_textured_model_geo_labeling.vec"
-# choice: the photo of every face, used by both runs after it; off / on: the same choice, without and with PATCH18
-for mode in ("choice", "off", "on"):
+# choice: the photo of every face, used by the runs after it; off / on: the same choice, without and with PATCH18; off2: off once
+# more - what two identical runs differ by (part of the colour levelling runs on 16 threads), the yardstick for on against off
+for mode in ("choice", "off", "on", "off2"):
     out = "/tmp/patch18/" + mode
     os.makedirs(out, exist_ok=True)
     c = ["/tmp/patch18/texrecon"] + cmd[1:3] + [os.path.join(out, "odm_textured_model_geo")] + cmd[4:]
     if mode != "choice":
         c = [x for x in c if x != "--write_labeling"] + ["-L", labeling]
-    if mode == "off":
+    if mode in ("off", "off2"):
         c.append("--no_patch18")
-    print("\n=== %s ===\n%s" % ({"choice": "the photo choice (with PATCH18)", "off": "PATCH18 off", "on": "PATCH18 on"}[mode],
+    print("\n=== %s ===\n%s" % ({"choice": "the photo choice (with PATCH18)", "off": "PATCH18 off", "on": "PATCH18 on",
+                                  "off2": "PATCH18 off, once more (the yardstick)"}[mode],
                                  " ".join(shlex.quote(x) for x in c)), flush=True)
     t = time.time()
     with open(os.path.join(out, "texrecon.log"), "w") as f:
         r = subprocess.run(c, stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, LD_LIBRARY_PATH="/code/SuperBuild/install/lib"))
     print("exit %d after %.0f s" % (r.returncode, time.time() - t))
-    if mode != "choice":
+    if mode in ("off", "on"):
         # the marker written in two parts: update-node.sh reads the patch level from the highest bracketed marker in the
         # ODX code, scripts included, and this test must not raise it (the node gets PATCH18 only with the new texrecon)
         for line in open(os.path.join(out, "texrecon.log"), errors="replace"):
@@ -161,16 +164,20 @@ def face_colours(prefix):
             colours[key] = img[y, x].astype(np.int16)
     return colours
 
-print("\n=== Comparison: the colour of every face, PATCH18 on against off (the same photo choice) ===")
-off = face_colours("/tmp/patch18/off/odm_textured_model_geo")
-on = face_colours("/tmp/patch18/on/odm_textured_model_geo")
-common = [k for k in off if k in on]
-print("faces: %d without PATCH18, %d with, %d in both" % (len(off), len(on), len(common)))
-diffs = np.array([int(np.abs(off[k] - on[k]).max()) for k in common])
-hist = np.bincount(diffs, minlength=256)
-n = len(diffs)
-print("largest channel difference per face: equal %.3f %%, 1 step %.3f %%, 2 steps %.4f %%, 3 or more %.5f %% (%d faces); largest %d" % (
-    100.0 * hist[0] / n, 100.0 * hist[1] / n, 100.0 * hist[2] / n, 100.0 * hist[3:].sum() / n, int(hist[3:].sum()), int(diffs.max())))
+def compare(title, a_name, b_name):
+    a = face_colours("/tmp/patch18/%s/odm_textured_model_geo" % a_name)
+    b = face_colours("/tmp/patch18/%s/odm_textured_model_geo" % b_name)
+    common = [k for k in a if k in b]
+    print("\n=== %s ===" % title)
+    print("faces: %d and %d, %d in both" % (len(a), len(b), len(common)))
+    diffs = np.array([int(np.abs(a[k] - b[k]).max()) for k in common])
+    hist = np.bincount(diffs, minlength=256)
+    n = len(diffs)
+    print("largest channel difference per face: equal %.3f %%, 1 step %.3f %%, 2 steps %.4f %%, 3 or more %.5f %% (%d faces); largest %d" % (
+        100.0 * hist[0] / n, 100.0 * hist[1] / n, 100.0 * hist[2] / n, 100.0 * hist[3:].sum() / n, int(hist[3:].sum()), int(diffs.max())))
+
+compare("Yardstick: PATCH18 off against off once more (two identical runs)", "off", "off2")
+compare("PATCH18 on against off (the same photo choice)", "off", "on")
 PY
     echo
     echo "The results stay in $node:/tmp/patch18 (choice, off, on); remove them with: $0 ab $node $uuid clean"
