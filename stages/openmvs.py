@@ -15,6 +15,7 @@ from modules.point_cloud import fast_merge_ply
 
 ROI_WIDEN_XY = 20.0     # [PATCH13] metres added round the sparse points sideways ...
 ROI_WIDEN_Z = 60.0      # ... and in height
+EMPTY_PIECE_BYTES = 4096  # [PATCH16] a piece's scene file smaller than this holds no photo (empty: 324 bytes; one photo's path and camera alone are more)
 
 
 def with_sparse_roi(scene_file, openmvs_dir, depthmaps_dir, gpu_config):
@@ -222,6 +223,15 @@ class ODMOpenMVSStage(types.ODM_Stage):
                 scene_ply_files = []
 
                 for sf in scene_files:
+                    # [PATCH16] OpenMVS can cut off an empty piece at the edge of the region: a scene file of a few hundred bytes without a single
+                    # photo, which DensifyPointCloud refuses ("invalid project") and ODX then reported as a piece that could not be reconstructed
+                    # (Teodora Alonzo, 2026-12-01: scene_0013.mvs, 324 bytes; the smallest real piece 523 KB). Nothing is lost: skipped, not a failure.
+                    if os.path.getsize(sf) < EMPTY_PIECE_BYTES:
+                        log.INFO("[PATCH16] Piece %s holds no photos (%d bytes, an empty piece at the edge of the region): nothing to fuse, skipped"
+                                 % (os.path.basename(sf), os.path.getsize(sf)))
+                        files_to_remove.append(sf)
+                        continue
+
                     p, _ = os.path.splitext(sf)
                     scene_ply_unfiltered = p + "_dense.ply"
                     scene_ply = p + "_dense_dense_filtered.ply"
