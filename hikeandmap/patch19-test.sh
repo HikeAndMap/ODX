@@ -104,6 +104,30 @@ if cmd is None:
 if "--write_labeling" not in cmd:
     cmd.append("--write_labeling")
 
+# PATCH19 v6: the ground grid PATCH8 left in the task, gaps filled, as texrecon's HAMGRD01 grid (as ODX will write it)
+tif = os.path.join(task, "opensfm", "undistorted", "wire_masks_ground.tif")
+if os.path.exists(tif):
+    import struct
+    import numpy as np
+    import rasterio
+    from rasterio.fill import fillnodata
+    with rasterio.open(tif) as src:
+        z = src.read(1).astype(np.float32)
+        t = src.transform
+        nodata = src.nodata if src.nodata is not None else -9999.0
+    valid = (z != nodata) & np.isfinite(z)
+    if valid.sum() >= 4:
+        filled = fillnodata(z, mask=valid.astype(np.uint8), max_search_distance=300.0 / abs(t.a), smoothing_iterations=0)
+        filled[~np.isfinite(filled) | (filled == nodata)] = float(np.median(z[valid]))
+        with open("/tmp/patch19/ground_grid.bin", "wb") as f:
+            f.write(b"HAMGRD01")
+            f.write(struct.pack("<iiddd", filled.shape[1], filled.shape[0], float(t.c), float(t.f), float(t.a)))
+            f.write(np.ascontiguousarray(filled, dtype="<f4").tobytes())
+        cmd.append("--ground_grid=/tmp/patch19/ground_grid.bin")
+        print("ground grid for PATCH19 from the task's wire_masks_ground.tif")
+else:
+    print("no ground grid in the task (opensfm/undistorted/wire_masks_ground.tif): PATCH19 tries the faces within 30 deg of level")
+
 # the markers written in two parts: update-node.sh reads the patch level from the highest bracketed marker in the ODX code,
 # scripts included, and this test must not raise it (the node gets PATCH18 / PATCH19 only with the new texrecon)
 markers = ("[PATCH" + "18]", "[PATCH" + "19]", "[PATCH9] Step:", "Whole texturing")
@@ -404,6 +428,31 @@ def draw(prefix, box, png):
     cv2.imwrite(png, out)
 
 
+def ground_grid_bin(task, dst):
+    """PATCH19 v6: the ground grid PATCH8 left in the task (opensfm/undistorted/wire_masks_ground.tif, PDAL's ground points,
+    1 m cells), its gaps filled as wire_ground.ground_grid does, written as texrecon's HAMGRD01 grid. None if missing."""
+    import struct
+    tif = os.path.join(task, "opensfm", "undistorted", "wire_masks_ground.tif")
+    if not os.path.exists(tif):
+        return None
+    import rasterio
+    from rasterio.fill import fillnodata
+    with rasterio.open(tif) as src:
+        z = src.read(1).astype(np.float32)
+        t = src.transform
+        nodata = src.nodata if src.nodata is not None else -9999.0
+    valid = (z != nodata) & np.isfinite(z)
+    if valid.sum() < 4:
+        return None
+    filled = fillnodata(z, mask=valid.astype(np.uint8), max_search_distance=300.0 / abs(t.a), smoothing_iterations=0)
+    filled[~np.isfinite(filled) | (filled == nodata)] = float(np.median(z[valid]))
+    with open(dst, "wb") as f:
+        f.write(b"HAMGRD01")
+        f.write(struct.pack("<iiddd", filled.shape[1], filled.shape[0], float(t.c), float(t.f), float(t.a)))
+        f.write(np.ascontiguousarray(filled, dtype="<f4").tobytes())
+    return dst
+
+
 def run_area(task, texrecon, work, args):
     """args: squares "E,N,half" and any number of "--variant NAME=texrecon options" (PATCH19 on plus those options).
     Every run writes its labeling; the drawings, the labelings and the cut mesh go to work/out."""
@@ -442,7 +491,13 @@ def run_area(task, texrecon, work, args):
         shutil.copy(os.path.join(work, "mesh.ply"), os.path.join(outdir, "mesh.ply"))
     open(os.path.join(outdir, "offset.txt"), "w").write("%.3f %.3f\n" % tuple(offset))
     rest = [a for a in cmd[4:] if not a.startswith("--write_labeling")] + ["--write_labeling"]
-    markers = ("[PATCH" + "19]", "Whole texturing")
+    grid = ground_grid_bin(task, os.path.join(work, "ground_grid.bin"))
+    if grid:
+        rest.append("--ground_grid=" + grid)
+        print("ground grid for PATCH19 from the task's wire_masks_ground.tif: " + grid)
+    else:
+        print("no ground grid in the task (opensfm/undistorted/wire_masks_ground.tif): PATCH19 tries the faces within 30 deg of level")
+    markers = ("[PATCH" + "19]", "Whole texturing", "texture patches")
     runs = [("off", ["--no_patch19"]), ("on", [])] + variants
     for mode, extra in runs:
         out = os.path.join(work, mode)
