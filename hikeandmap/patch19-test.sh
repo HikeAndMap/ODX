@@ -14,9 +14,17 @@
 #                                          and memory of every step, how many faces changed photo, and writes the faces
 #                                          that changed (with and without PATCH19) to /tmp/patch19-changes.json.gz on the
 #                                          server, to look at them next to the photos.
+#   patch19-test.sh area <node> <task uuid> <E,N,half> [<E,N,half> ...]
+#                                          the same on small squares of a large task (UTM centre and half side in metres):
+#                                          its 2.5D mesh cut to the squares plus a margin (so the roofs that hide a road
+#                                          stay in), only the photos taken within 120 m of them, textured without and with
+#                                          PATCH19 - minutes instead of hours. Every square is drawn from above from both
+#                                          textured models and packed with the console lines into /tmp/patch19-area.tar
+#                                          on the server.
 #
 # The task must have run its texturing stage on that node (its files are still there for 14 days). The nodes and their
-# tasks are not changed: the test binary and the results stay in /tmp of the node (removed with "ab ... clean").
+# tasks are not changed: the test binary and the results stay in /tmp of the node (removed with "ab ... clean" or
+# "area <node> <uuid> clean").
 set -euo pipefail
 
 OUT=/root/patch19
@@ -194,8 +202,263 @@ PY
     echo "The results stay in $node:/tmp/patch19 (off, on, off2); remove them with: $0 ab $node $uuid clean"
 }
 
+area() {
+    local node=$1 uuid=$2
+    shift 2
+    local task=/var/www/data/$uuid
+    if [ "${1:-}" = "clean" ]; then
+        docker exec "$node" rm -rf /tmp/patch19area
+        rm -rf /tmp/patch19-area /tmp/patch19-area.tar
+        echo "Removed /tmp/patch19area from $node and /tmp/patch19-area.tar"
+        return
+    fi
+    [ $# -ge 1 ] || { echo "Usage: $0 area <node> <task uuid> <E,N,half> [<E,N,half> ...]"; exit 1; }
+    test -x "$OUT/texrecon" || { echo "Build it first: $0 build"; exit 1; }
+    docker exec "$node" test -f "$task/odm_meshing/odm_25dmesh.ply" || { echo "$node has no 2.5D mesh for $uuid"; exit 1; }
+
+    docker exec "$node" rm -rf /tmp/patch19area
+    docker exec "$node" mkdir -p /tmp/patch19area
+    docker cp "$OUT/texrecon" "$node:/tmp/patch19area/texrecon"
+    # the tool: cuts the mesh and the photo list to the squares, textures them without and with PATCH19, draws them
+    docker exec -i "$node" sh -c 'cat > /tmp/patch19area/area_tool.py' <<'PY'
+import os, re, shlex, subprocess, sys, time
+import numpy as np
+
+MARGIN = 15.0       # metres of mesh kept around a square: the roofs that hide its ground from a slanted photo
+CAMERA_REACH = 120.0  # metres: photos taken farther from a square are left out
+RES = 0.01          # metres per pixel of the drawings
+
+
+def task_offset(task):
+    for p in ("odm_georeferencing/coords.txt", "odm_georeferencing/odm_georeferencing_model_geo.txt"):
+        path = os.path.join(task, p)
+        if os.path.exists(path):
+            lines = open(path).read().split("\n")
+            return [float(v) for v in lines[1].split()[:2]]
+    sys.exit("no coords.txt in the task: its offset is not known")
+
+
+def read_ply(path):
+    """Binary little-endian PLY: vertices (any float/double/int properties) and triangles (list uchar/int)."""
+    types = {"float": "<f4", "float32": "<f4", "double": "<f8", "float64": "<f8", "uchar": "u1", "uint8": "u1",
+             "char": "i1", "int8": "i1", "short": "<i2", "ushort": "<u2", "int": "<i4", "int32": "<i4",
+             "uint": "<u4", "uint32": "<u4"}
+    with open(path, "rb") as f:
+        header = []
+        while True:
+            line = f.readline()
+            if not line:
+                sys.exit("not a PLY file: " + path)
+            line = line.decode("ascii", "replace").strip()
+            header.append(line)
+            if line == "end_header":
+                break
+        body = f.read()
+    if "format binary_little_endian 1.0" not in header:
+        sys.exit("only binary little-endian PLY is handled: " + path)
+    elements, current = [], None
+    for line in header:
+        p = line.split()
+        if p[0] == "element":
+            current = {"name": p[1], "count": int(p[2]), "props": []}
+            elements.append(current)
+        elif p[0] == "property" and current is not None:
+            current["props"].append(p[1:])
+    vert = next(e for e in elements if e["name"] == "vertex")
+    face = next(e for e in elements if e["name"] == "face")
+    if elements.index(vert) != 0 or elements.index(face) != 1 or len(elements) != 2:
+        sys.exit("unexpected PLY layout (vertex then face expected): " + path)
+    vdtype = np.dtype([(p[1], types[p[0]]) for p in vert["props"]])
+    if len(face["props"]) != 1 or face["props"][0][0] != "list":
+        sys.exit("unexpected face properties: %s" % face["props"])
+    _, ctype, itype, _ = face["props"][0]
+    fdtype = np.dtype([("n", types[ctype]), ("v", types[itype], (3,))])
+    verts = np.frombuffer(body, dtype=vdtype, count=vert["count"])
+    faces = np.frombuffer(body, dtype=fdtype, count=face["count"], offset=vert["count"] * vdtype.itemsize)
+    if not np.all(faces["n"] == 3):
+        sys.exit("only triangles are handled")
+    return header, vdtype, fdtype, verts, faces
+
+
+def write_ply(path, header, vdtype, fdtype, verts, faces):
+    out = []
+    for line in header:
+        if line.startswith("element vertex"):
+            line = "element vertex %d" % len(verts)
+        elif line.startswith("element face"):
+            line = "element face %d" % len(faces)
+        out.append(line)
+    with open(path, "wb") as f:
+        f.write(("\n".join(out) + "\n").encode("ascii"))
+        f.write(np.ascontiguousarray(verts, dtype=vdtype).tobytes())
+        f.write(np.ascontiguousarray(faces, dtype=fdtype).tobytes())
+
+
+def crop_mesh(src, dst, boxes):
+    """Keep the triangles whose centre lies within a square plus MARGIN (mesh coordinates)."""
+    header, vdtype, fdtype, verts, faces = read_ply(src)
+    xy = np.stack([verts["x"], verts["y"]], 1).astype(np.float64)
+    c = xy[faces["v"]].mean(1)
+    keep = np.zeros(len(faces), bool)
+    for x, y, h in boxes:
+        keep |= (np.abs(c[:, 0] - x) <= h + MARGIN) & (np.abs(c[:, 1] - y) <= h + MARGIN)
+    kept = faces[keep]
+    used = np.unique(kept["v"].ravel())
+    remap = np.full(len(verts), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    new_faces = np.zeros(len(kept), dtype=fdtype)
+    new_faces["n"] = 3
+    new_faces["v"] = remap[kept["v"]]
+    write_ply(dst, header, vdtype, fdtype, verts[used], new_faces)
+    return len(kept), len(faces)
+
+
+def crop_nvm(src, dst, boxes):
+    """Only the photos taken within CAMERA_REACH of a square (camera centre, mesh coordinates), no points."""
+    lines = open(src).read().split("\n")
+    i = 0
+    while not lines[i].strip():
+        i += 1
+    head = lines[i]
+    i += 1
+    while not lines[i].strip():
+        i += 1
+    n = int(lines[i].split()[0])
+    cams = lines[i + 1:i + 1 + n]
+    keep = []
+    for cam in cams:
+        p = cam.split()
+        cx, cy = float(p[6]), float(p[7])
+        for x, y, h in boxes:
+            if abs(cx - x) <= h + CAMERA_REACH and abs(cy - y) <= h + CAMERA_REACH:
+                keep.append(cam)
+                break
+    with open(dst, "w") as f:
+        f.write(head + "\n\n%d\n" % len(keep))
+        f.write("\n".join(keep) + "\n\n0\n")
+    return len(keep), n
+
+
+def draw(prefix, box, png):
+    """The textured model (obj + mtl + atlases) drawn from above over the square, higher faces over lower ones."""
+    import cv2
+    x0, y0, h = box
+    size = int(round(2 * h / RES))
+    folder = os.path.dirname(prefix)
+    maps, name = {}, None
+    for line in open(prefix + ".mtl"):
+        if line.startswith("newmtl "):
+            name = line.split()[1]
+        elif line.startswith("map_Kd ") and name:
+            maps[name] = os.path.join(folder, line.split(None, 1)[1].strip())
+    v, vt, faces, current = [], [], [], None
+    for line in open(prefix + ".obj"):
+        if line.startswith("v "):
+            v.append([float(a) for a in line.split()[1:4]])
+        elif line.startswith("vt "):
+            vt.append([float(a) for a in line.split()[1:3]])
+        elif line.startswith("usemtl "):
+            current = line.split()[1]
+        elif line.startswith("f "):
+            a = [p.split("/") for p in line.split()[1:4]]
+            faces.append((current, [int(q[0]) - 1 for q in a], [int(q[1]) - 1 for q in a]))
+    v = np.array(v)
+    vt = np.array(vt)
+    out = np.zeros((size, size, 3), np.uint8)
+    atlases = {}
+    order = sorted(range(len(faces)), key=lambda k: v[faces[k][1], 2].mean())
+    for k in order:
+        mat, vi, ti = faces[k]
+        p = v[vi]
+        dst = np.stack([(p[:, 0] - (x0 - h)) / RES, ((y0 + h) - p[:, 1]) / RES], 1).astype(np.float32)
+        if dst[:, 0].max() < 0 or dst[:, 1].max() < 0 or dst[:, 0].min() >= size or dst[:, 1].min() >= size:
+            continue
+        if mat not in atlases:
+            atlases[mat] = cv2.imread(maps[mat], cv2.IMREAD_COLOR)
+        img = atlases[mat]
+        ah, aw = img.shape[:2]
+        src = np.stack([vt[ti, 0] * aw, (1.0 - vt[ti, 1]) * ah], 1).astype(np.float32)
+        bx0 = max(0, int(np.floor(dst[:, 0].min())))
+        by0 = max(0, int(np.floor(dst[:, 1].min())))
+        bx1 = min(size, int(np.ceil(dst[:, 0].max())) + 1)
+        by1 = min(size, int(np.ceil(dst[:, 1].max())) + 1)
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+        local = dst - np.array([bx0, by0], np.float32)
+        try:
+            m = cv2.getAffineTransform(src, local)
+        except cv2.error:
+            continue
+        patch = cv2.warpAffine(img, m, (bx1 - bx0, by1 - by0), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        mask = np.zeros((by1 - by0, bx1 - bx0), np.uint8)
+        cv2.fillConvexPoly(mask, np.round(local * 16).astype(np.int32), 1, lineType=cv2.LINE_8, shift=4)
+        sel = mask.astype(bool)
+        out[by0:by1, bx0:bx1][sel] = patch[sel]
+    cv2.imwrite(png, out)
+
+
+def run_area(task, texrecon, work, specs):
+    offset = task_offset(task)
+    boxes_utm = [tuple(float(a) for a in s.split(",")) for s in specs]
+    boxes = [(e - offset[0], n - offset[1], h) for e, n, h in boxes_utm]
+    os.makedirs(work, exist_ok=True)
+    cmd = None
+    log = os.path.join(task, "task_output.txt")
+    for line in open(log, errors="replace"):
+        m = re.search(r'running ("?[^"]*texrecon"?\s.*)$', line)
+        if m and "odm_25dmesh.ply" in m.group(1):
+            cmd = shlex.split(m.group(1))
+    if cmd is None:
+        sys.exit("no texrecon line in " + log)
+    t = time.time()
+    nf, total = crop_mesh(cmd[2], os.path.join(work, "mesh.ply"), boxes)
+    print("mesh cut to the squares and %.0f m around them: %d of %d triangles (%.0f s)" % (MARGIN, nf, total, time.time() - t))
+    nc, ntotal = crop_nvm(cmd[1], os.path.join(work, "scene.nvm"), boxes)
+    print("photos taken within %.0f m of the squares: %d of %d" % (CAMERA_REACH, nc, ntotal))
+    rest = [a for a in cmd[4:] if not a.startswith("--write_labeling")]
+    markers = ("[PATCH" + "19]", "Whole texturing")
+    for mode in ("off", "on"):
+        out = os.path.join(work, mode)
+        os.makedirs(out, exist_ok=True)
+        c = [texrecon, os.path.join(work, "scene.nvm"), os.path.join(work, "mesh.ply"),
+             os.path.join(out, "odm_textured_model_geo")] + rest + (["--no_patch19"] if mode == "off" else [])
+        print("\n=== PATCH19 %s ===\n%s" % (mode, " ".join(shlex.quote(x) for x in c)), flush=True)
+        t = time.time()
+        with open(os.path.join(out, "texrecon.log"), "w") as f:
+            r = subprocess.run(c, stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, LD_LIBRARY_PATH="/code/SuperBuild/install/lib"))
+        print("exit %d after %.0f s" % (r.returncode, time.time() - t))
+        for line in open(os.path.join(out, "texrecon.log"), errors="replace"):
+            if any(m in line for m in markers):
+                print("  " + line.strip())
+        if r.returncode != 0:
+            sys.exit("texrecon failed: see " + os.path.join(out, "texrecon.log"))
+        for k, (box, utm) in enumerate(zip(boxes, boxes_utm)):
+            png = os.path.join(work, "square%d_E%.0f_N%.0f_%s.png" % (k + 1, utm[0], utm[1], mode))
+            t = time.time()
+            draw(os.path.join(out, "odm_textured_model_geo"), box, png)
+            print("drawn %s (%.0f s)" % (os.path.basename(png), time.time() - t))
+
+
+if __name__ == "__main__":
+    run_area(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:])
+PY
+    docker exec "$node" python3 /tmp/patch19area/area_tool.py "$task" /tmp/patch19area/texrecon /tmp/patch19area/work "$@"         | tee /tmp/patch19-area.log
+    rm -rf /tmp/patch19-area
+    mkdir -p /tmp/patch19-area
+    for f in $(docker exec "$node" sh -c 'ls /tmp/patch19area/work/*.png'); do
+        docker cp "$node:$f" /tmp/patch19-area/
+    done
+    cp /tmp/patch19-area.log /tmp/patch19-area/
+    tar -cf /tmp/patch19-area.tar -C /tmp patch19-area
+    chmod 644 /tmp/patch19-area.tar
+    echo
+    echo "The drawings and this console are in /tmp/patch19-area.tar on the server."
+    echo "The results stay in $node:/tmp/patch19area; remove them with: $0 area $node $uuid clean"
+}
+
 case "${1:-}" in
     build) build "${2:-}" ;;
     ab) [ $# -ge 3 ] || { echo "Usage: $0 ab <node> <task uuid> [clean]"; exit 1; }; ab "$2" "$3" "${4:-}" ;;
-    *) echo "Usage: $0 build [commit] | ab <node> <task uuid> [clean]"; exit 1 ;;
+    area) [ $# -ge 4 ] || { echo "Usage: $0 area <node> <task uuid> <E,N,half> [<E,N,half> ...] | clean"; exit 1; }; shift; area "$@" ;;
+    *) echo "Usage: $0 build [commit] | ab <node> <task uuid> [clean] | area <node> <task uuid> <E,N,half> ... | clean"; exit 1 ;;
 esac
