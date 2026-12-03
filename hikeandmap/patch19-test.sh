@@ -326,12 +326,17 @@ def crop_nvm(src, dst, boxes):
     n = int(lines[i].split()[0])
     cams = lines[i + 1:i + 1 + n]
     keep = []
+    folder = os.path.dirname(os.path.abspath(src))
     for cam in cams:
         p = cam.split()
         cx, cy = float(p[6]), float(p[7])
         for x, y, h in boxes:
             if abs(cx - x) <= h + CAMERA_REACH and abs(cy - y) <= h + CAMERA_REACH:
-                keep.append(cam)
+                # the photo paths are relative to the NVM's folder (images/...tif): written in full, as the cut NVM
+                # lies elsewhere
+                if not os.path.isabs(p[0]):
+                    p[0] = os.path.join(folder, p[0])
+                keep.append(" ".join(p))
                 break
     with open(dst, "w") as f:
         f.write(head + "\n\n%d\n" % len(keep))
