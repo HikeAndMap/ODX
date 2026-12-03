@@ -14,12 +14,14 @@
 #                                          and memory of every step, how many faces changed photo, and writes the faces
 #                                          that changed (with and without PATCH19) to /tmp/patch19-changes.json.gz on the
 #                                          server, to look at them next to the photos.
-#   patch19-test.sh area <node> <task uuid> <E,N,half> [<E,N,half> ...]
+#   patch19-test.sh area <node> <task uuid> <E,N,half> [<E,N,half> ...] [--variant "NAME=texrecon options" ...]
 #                                          the same on small squares of a large task (UTM centre and half side in metres):
 #                                          its 2.5D mesh cut to the squares plus a margin (so the roofs that hide a road
 #                                          stay in), only the photos taken within 120 m of them, textured without and with
-#                                          PATCH19 - minutes instead of hours. Every square is drawn from above from both
-#                                          textured models and packed with the console lines into /tmp/patch19-area.tar
+#                                          PATCH19 - minutes instead of hours - and once more for every --variant (PATCH19
+#                                          on plus those options, e.g. "level45=--patch19_level_angle=45"). Every square is
+#                                          drawn from above from every textured model and packed with the photo choice of
+#                                          every run (labeling), the cut mesh and the console into /tmp/patch19-area.tar
 #                                          on the server.
 #
 # The task must have run its texturing stage on that node (its files are still there for 14 days). The nodes and their
@@ -212,7 +214,7 @@ area() {
         echo "Removed /tmp/patch19area from $node and /tmp/patch19-area.tar"
         return
     fi
-    [ $# -ge 1 ] || { echo "Usage: $0 area <node> <task uuid> <E,N,half> [<E,N,half> ...]"; exit 1; }
+    [ $# -ge 1 ] || { echo "Usage: $0 area <node> <task uuid> <E,N,half> [<E,N,half> ...] [--variant \"NAME=options\" ...]"; exit 1; }
     test -x "$OUT/texrecon" || { echo "Build it first: $0 build"; exit 1; }
     docker exec "$node" test -f "$task/odm_meshing/odm_25dmesh.ply" || { echo "$node has no 2.5D mesh for $uuid"; exit 1; }
 
@@ -221,7 +223,7 @@ area() {
     docker cp "$OUT/texrecon" "$node:/tmp/patch19area/texrecon"
     # the tool: cuts the mesh and the photo list to the squares, textures them without and with PATCH19, draws them
     docker exec -i "$node" sh -c 'cat > /tmp/patch19area/area_tool.py' <<'PY'
-import os, re, shlex, subprocess, sys, time
+import os, re, shlex, shutil, subprocess, sys, time
 import numpy as np
 
 MARGIN = 15.0       # metres of mesh kept around a square: the roofs that hide its ground from a slanted photo
@@ -402,11 +404,27 @@ def draw(prefix, box, png):
     cv2.imwrite(png, out)
 
 
-def run_area(task, texrecon, work, specs):
+def run_area(task, texrecon, work, args):
+    """args: squares "E,N,half" and any number of "--variant NAME=texrecon options" (PATCH19 on plus those options).
+    Every run writes its labeling; the drawings, the labelings and the cut mesh go to work/out."""
+    specs, variants = [], []
+    i = 0
+    while i < len(args):
+        if args[i] == "--variant" and i + 1 < len(args):
+            name, _, opts = args[i + 1].partition("=")
+            if not re.match(r"^[A-Za-z0-9_-]+$", name):
+                sys.exit("a variant name may only hold letters, digits, - and _: " + name)
+            variants.append((name, shlex.split(opts)))
+            i += 2
+        else:
+            specs.append(args[i])
+            i += 1
     offset = task_offset(task)
     boxes_utm = [tuple(float(a) for a in s.split(",")) for s in specs]
     boxes = [(e - offset[0], n - offset[1], h) for e, n, h in boxes_utm]
     os.makedirs(work, exist_ok=True)
+    outdir = os.path.join(work, "out")
+    os.makedirs(outdir, exist_ok=True)
     cmd = None
     log = os.path.join(task, "task_output.txt")
     for line in open(log, errors="replace"):
@@ -420,14 +438,18 @@ def run_area(task, texrecon, work, specs):
     print("mesh cut to the squares and %.0f m around them: %d of %d triangles (%.0f s)" % (MARGIN, nf, total, time.time() - t))
     nc, ntotal = crop_nvm(cmd[1], os.path.join(work, "scene.nvm"), boxes)
     print("photos taken within %.0f m of the squares: %d of %d" % (CAMERA_REACH, nc, ntotal))
-    rest = [a for a in cmd[4:] if not a.startswith("--write_labeling")]
+    if os.path.getsize(os.path.join(work, "mesh.ply")) < 60 * 1024 * 1024:
+        shutil.copy(os.path.join(work, "mesh.ply"), os.path.join(outdir, "mesh.ply"))
+    open(os.path.join(outdir, "offset.txt"), "w").write("%.3f %.3f\n" % tuple(offset))
+    rest = [a for a in cmd[4:] if not a.startswith("--write_labeling")] + ["--write_labeling"]
     markers = ("[PATCH" + "19]", "Whole texturing")
-    for mode in ("off", "on"):
+    runs = [("off", ["--no_patch19"]), ("on", [])] + variants
+    for mode, extra in runs:
         out = os.path.join(work, mode)
         os.makedirs(out, exist_ok=True)
-        c = [texrecon, os.path.join(work, "scene.nvm"), os.path.join(work, "mesh.ply"),
-             os.path.join(out, "odm_textured_model_geo")] + rest + (["--no_patch19"] if mode == "off" else [])
-        print("\n=== PATCH19 %s ===\n%s" % (mode, " ".join(shlex.quote(x) for x in c)), flush=True)
+        prefix = os.path.join(out, "odm_textured_model_geo")
+        c = [texrecon, os.path.join(work, "scene.nvm"), os.path.join(work, "mesh.ply"), prefix] + rest + extra
+        print("\n=== %s ===\n%s" % (mode, " ".join(shlex.quote(x) for x in c)), flush=True)
         t = time.time()
         with open(os.path.join(out, "texrecon.log"), "w") as f:
             r = subprocess.run(c, stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, LD_LIBRARY_PATH="/code/SuperBuild/install/lib"))
@@ -437,27 +459,26 @@ def run_area(task, texrecon, work, specs):
                 print("  " + line.strip())
         if r.returncode != 0:
             sys.exit("texrecon failed: see " + os.path.join(out, "texrecon.log"))
+        for suffix in ("_labeling_faces.bin", "_labeling_views.txt"):
+            if os.path.exists(prefix + suffix):
+                shutil.copy(prefix + suffix, os.path.join(outdir, mode + suffix))
         for k, (box, utm) in enumerate(zip(boxes, boxes_utm)):
-            png = os.path.join(work, "square%d_E%.0f_N%.0f_%s.png" % (k + 1, utm[0], utm[1], mode))
+            png = os.path.join(outdir, "square%d_E%.0f_N%.0f_%s.png" % (k + 1, utm[0], utm[1], mode))
             t = time.time()
-            draw(os.path.join(out, "odm_textured_model_geo"), box, png)
+            draw(prefix, box, png)
             print("drawn %s (%.0f s)" % (os.path.basename(png), time.time() - t))
-
 
 if __name__ == "__main__":
     run_area(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:])
 PY
     docker exec "$node" python3 /tmp/patch19area/area_tool.py "$task" /tmp/patch19area/texrecon /tmp/patch19area/work "$@"         | tee /tmp/patch19-area.log
     rm -rf /tmp/patch19-area
-    mkdir -p /tmp/patch19-area
-    for f in $(docker exec "$node" sh -c 'ls /tmp/patch19area/work/*.png'); do
-        docker cp "$node:$f" /tmp/patch19-area/
-    done
+    docker cp "$node:/tmp/patch19area/work/out" /tmp/patch19-area
     cp /tmp/patch19-area.log /tmp/patch19-area/
     tar -cf /tmp/patch19-area.tar -C /tmp patch19-area
     chmod 644 /tmp/patch19-area.tar
     echo
-    echo "The drawings and this console are in /tmp/patch19-area.tar on the server."
+    echo "The drawings, the photo choice of every run, the cut mesh and this console are in /tmp/patch19-area.tar on the server."
     echo "The results stay in $node:/tmp/patch19area; remove them with: $0 area $node $uuid clean"
 }
 
