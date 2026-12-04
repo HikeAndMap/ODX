@@ -12,6 +12,7 @@ from modules import gcp_texture
 from modules import vehicle_boxes
 from modules import wire_masks
 from modules import wire_ground
+from modules import hidden_views
 from modules import surveys
 from modules import ai
 from modules.run_timing import timing as run_timing
@@ -130,6 +131,22 @@ class ODMMvsTexStage(types.ODM_Stage):
                                                  smrf, args.max_concurrency, log):
                         masked_ground_file = ground_file
 
+        # [PATCH19] the ground under the 2.5D mesh, for texrecon: only faces within 1 m of it lose the photos in which a
+        # roof or a wall stands between them and the camera (modules/hidden_views.py); PATCH8's ground grid is reused
+        ground_grid_file = None
+        if nadir_run is not None and (not io.file_exists(os.path.join(nadir_run['out_dir'], tree.odm_textured_model_obj)) or self.rerun()):
+            undistorted = os.path.dirname(nadir_run['nvm_file'])
+            ground_grid_file = os.path.join(undistorted, hidden_views.GRID_FILE)
+            smrf = (args.smrf_scalar, args.smrf_slope, args.smrf_threshold, args.smrf_window)
+            try:
+                with run_timing.measure('[PATCH19] ground grid'):
+                    if not hidden_views.write_ground_grid(ground_grid_file, tree.filtered_point_cloud,
+                                                          os.path.join(undistorted, "wire_masks_ground.tif"), smrf, log):
+                        ground_grid_file = None
+            except Exception as e:
+                log.WARNING("[PATCH19] Cannot make the ground grid (%s): only faces within 30 deg of level lose the photos a roof hides" % str(e))
+                ground_grid_file = None
+
         for r in nonloc.runs:
             if not io.dir_exists(r['out_dir']):
                 system.mkdir_p(r['out_dir'])
@@ -206,7 +223,12 @@ class ODMMvsTexStage(types.ODM_Stage):
                     'maskedBoxes': '--masked_boxes="%s"' % masked_boxes_file if (r['primary'] and masked_boxes_file) else '',
                     'maskedGround': '--masked_ground="%s"' % masked_ground_file if (r['primary'] and r['nadir'] and masked_ground_file) else '',
                     'viewSurveys': viewSurveys,
-                    'writeLabeling': '--write_labeling' if ortho_run else ''
+                    'writeLabeling': '--write_labeling' if ortho_run else '',
+                    # [PATCH19] the ground for the hidden photos (texrecon runs PATCH19 in nadir mode by itself)
+                    'groundGrid': '--ground_grid="%s"' % ground_grid_file if (r['primary'] and r['nadir'] and ground_grid_file) else '',
+                    # the texrecon of PATCH19 also holds PATCH18 (texture patches packed as 16-bit, atlases written as
+                    # soon as each is full); not used yet: it is still being measured
+                    'noPatch18': '--no_patch18'
                 }
 
                 mvs_tmp_dir = os.path.join(r['out_dir'], 'tmp')
@@ -229,6 +251,8 @@ class ODMMvsTexStage(types.ODM_Stage):
                         '{maskedBoxes} '
                         '{maskedGround} '
                         '{viewSurveys} '
+                        '{groundGrid} '
+                        '{noPatch18} '
                         '{writeLabeling} '
                         '{numThreads} '
                         '{maxTextureSize} '.format(**kwargs))

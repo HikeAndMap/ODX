@@ -9,7 +9,7 @@ ExternalProject_Add(${_proj_name}
   #--Download step--------------
   DOWNLOAD_DIR      ${SB_DOWNLOAD_DIR}/${_proj_name}
   GIT_REPOSITORY    https://github.com/HikeAndMap/mvs-texturing
-  GIT_TAG           b9f1650ee36e331420d22731767c2a228db53e3a
+  GIT_TAG           95c0c849e674228fbda34956efbfc1b07a1d28b9
   #--Update/Patch step----------
   UPDATE_COMMAND    ""
   #--Configure step-------------
