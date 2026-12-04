@@ -12,6 +12,14 @@
 #                                          and once more without PATCH18, as the yardstick of what two identical runs differ by.
 #                                          Then it compares the colour of every face (at its centre, in the atlas the
 #                                          model gives it), the time and the memory of every step.
+#   patch18-test.sh run <node> <task uuid> [clean]
+#                                          textures a finished task once with it, PATCH18 on, as the task's own run did
+#                                          (its texrecon command from the console, PATCH19 switched off with --no_patch19
+#                                          so the run matches a task made before PATCH19), in /tmp/patch18/run of the node,
+#                                          and prints the time and the memory of every step and the PATCH18 lines - to
+#                                          compare with the memory lines of the task's own texturing (a large task such as
+#                                          Alfonso Tabora: about 4 to 5 hours and up to about 180 GiB, so start it when no
+#                                          other large task runs on the server).
 #
 # The task must have run its texturing stage on that node (its files are still there for 14 days). The nodes and their
 # tasks are not changed: the test binary and the results stay in /tmp of the node (removed with "ab ... clean").
@@ -183,8 +191,67 @@ PY
     echo "The results stay in $node:/tmp/patch18 (choice, off, on); remove them with: $0 ab $node $uuid clean"
 }
 
+run() {
+    local node=$1 uuid=$2
+    local task=/var/www/data/$uuid
+    if [ "${3:-}" = "clean" ]; then
+        docker exec "$node" rm -rf /tmp/patch18/run
+        echo "Removed /tmp/patch18/run from $node"
+        return
+    fi
+    test -x "$OUT/texrecon" || { echo "Build it first: $0 build"; exit 1; }
+    docker exec "$node" test -f "$task/odm_meshing/odm_25dmesh.ply" || { echo "$node has no 2.5D mesh for $uuid"; exit 1; }
+    docker exec "$node" rm -rf /tmp/patch18/run
+    docker exec "$node" mkdir -p /tmp/patch18/run
+    docker cp "$OUT/texrecon" "$node:/tmp/patch18/texrecon"
+    echo "texrecon of mvs-texturing $(cat "$OUT/commit" 2>/dev/null || echo '?')"
+
+    docker exec -i "$node" python3 - "$task" <<'PY'
+import os, re, shlex, subprocess, sys, time
+task = sys.argv[1]
+cmd = None
+log = os.path.join(task, "task_output.txt")
+if os.path.exists(log):
+    for line in open(log, errors="replace"):
+        m = re.search(r'running ("?[^"]*texrecon"?\s.*)$', line)
+        if m and "odm_25dmesh.ply" in m.group(1):
+            cmd = shlex.split(m.group(1))
+if cmd is None:
+    sys.exit("No texrecon line in " + log + ": the task's own command is not known")
+out = "/tmp/patch18/run"
+c = ["/tmp/patch18/texrecon"] + cmd[1:3] + [os.path.join(out, "odm_textured_model_geo")] + [a for a in cmd[4:] if a not in ("--no_patch18", "--no_patch19")] + ["--no_patch19"]
+print("=== the task's texturing once more, PATCH18 on (PATCH19 off) ===\n%s" % " ".join(shlex.quote(x) for x in c), flush=True)
+t = time.time()
+with open(os.path.join(out, "texrecon.log"), "w") as f:
+    r = subprocess.run(c, stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, LD_LIBRARY_PATH="/code/SuperBuild/install/lib"))
+print("exit %d after %.0f s (%.1f h)" % (r.returncode, time.time() - t, (time.time() - t) / 3600.0))
+for line in open(os.path.join(out, "texrecon.log"), errors="replace"):
+    if ("[PATCH" + "18]") in line or "[PATCH9] Step:" in line or "Whole texturing" in line:
+        print("  " + line.strip())
+if r.returncode != 0:
+    sys.exit("texrecon failed: see " + os.path.join(out, "texrecon.log"))
+# the memory lines of the task's own texturing, to compare
+print("\n=== the task's own texturing (its console), to compare ===")
+seen = False
+for line in open(log, errors="replace"):
+    if "running" in line and "texrecon" in line and "odm_25dmesh.ply" in line:
+        seen = True
+        continue
+    if seen and ("[PATCH9] Step:" in line or "Whole texturing" in line or "[PATCH5] Memory in the mvs_texturing" in line):
+        print("  " + line.strip())
+    if seen and "Whole texturing" in line:
+        seen = False
+for line in open(log, errors="replace"):
+    if "[PATCH5] Memory in the mvs_texturing" in line:
+        print("  " + line.strip())
+PY
+    echo
+    echo "The result stays in $node:/tmp/patch18/run; remove it with: $0 run $node $uuid clean"
+}
+
 case "${1:-}" in
     build) build "${2:-}" ;;
     ab) [ $# -ge 3 ] || { echo "Usage: $0 ab <node> <task uuid> [clean]"; exit 1; }; ab "$2" "$3" "${4:-}" ;;
-    *) echo "Usage: $0 build [commit] | ab <node> <task uuid> [clean]"; exit 1 ;;
+    run) [ $# -ge 3 ] || { echo "Usage: $0 run <node> <task uuid> [clean]"; exit 1; }; run "$2" "$3" "${4:-}" ;;
+    *) echo "Usage: $0 build [commit] | ab <node> <task uuid> [clean] | run <node> <task uuid> [clean]"; exit 1 ;;
 esac
