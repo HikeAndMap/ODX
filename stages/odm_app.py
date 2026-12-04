@@ -32,7 +32,11 @@ class ODMApp:
             json_log_paths.append(args.copy_to)
 
         log.logger.init_json_output(json_log_paths, args)
-        
+
+        # [PATCH20] where NodeODX asks for a pause (WebODM: Pause after this step)
+        from modules import task_pause
+        task_pause.set_task_folder(args.project_path)
+
         dataset = ODMLoadDatasetStage('dataset', args, progress=5.0)
         split = ODMSplitStage('split', args, progress=75.0)
         merge = ODMMergeStage('merge', args, progress=100.0)

@@ -436,6 +436,10 @@ class ODM_Stage:
                      (self.args.rerun_from is not None and self.name in self.args.rerun_from)
     
     def run(self, outputs = {}):
+        # [PATCH20] a pause asked for in WebODM also starts between two stages
+        from modules import task_pause
+        task_pause.wait_if_requested("the %s stage" % self.name)
+
         start_time = system.now_raw()
         log.logger.log_json_stage_run(self.name, start_time)
 

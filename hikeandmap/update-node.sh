@@ -28,9 +28,10 @@ CPUS=${CPUS:-15}
 CLEANUP_MINUTES=${CLEANUP_MINUTES:-20160}
 
 ODX_REPO=https://github.com/HikeAndMap/ODX.git
-# NodeODX from our fork (WebODM/NodeODX 02296467 + the Dockerfile without BuildKit warnings), at a fixed commit
+# NodeODX from our fork (WebODM/NodeODX 02296467 + the Dockerfile without BuildKit warnings + [PATCH20] pause, freeze and
+# resume of a running task), at a fixed commit
 NODEODX_REPO=https://github.com/HikeAndMap/NodeODX.git
-NODEODX_COMMIT=f3a2b7bdfecad44dbb725f892ba280da1ec1136b
+NODEODX_COMMIT=23bd4c2a569b16a040756abb5d22961c2beabd4f
 
 LOGS=$WORK/logs
 

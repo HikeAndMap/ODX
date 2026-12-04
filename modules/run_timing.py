@@ -82,6 +82,18 @@ class RunTiming:
             if self._current is not None:
                 self._stages[self._current]['steps'].append(entry)
 
+    def add_pause(self, start, seconds, before):
+        """[PATCH20] A pause of the task: left out of the current stage's time (its start is moved on by it) and written
+        down as a step of kind 'pause'. start: datetime."""
+        with self._lock:
+            if self._current is not None:
+                s = self._stages[self._current]
+                if '_t0' in s:
+                    s['_t0'] += seconds
+                s['paused_seconds'] = round(s.get('paused_seconds', 0.0) + seconds, 2)
+                s['steps'].append({'name': 'paused before %s' % before, 'kind': 'pause', 'start': start.isoformat(),
+                                   'seconds': round(seconds, 2)})
+
     def add_detail(self, key, value):
         """Extra figures of the current stage under 'details' (the parts of OpenSfM's reconstruction)."""
         with self._lock:

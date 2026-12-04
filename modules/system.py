@@ -90,9 +90,14 @@ def run(cmd, env_paths=[context.superbuild_bin_path], env_vars={}, packages_path
     for k in env_vars:
         env[k] = str(env_vars[k])
 
+    # [PATCH20] a pause asked for in WebODM starts here, before the next program: the one before has exited
+    from modules import task_pause as _task_pause
+    from modules.run_timing import step_name as _step_name
+    _task_pause.wait_if_requested(_step_name(cmd))
+
     # [PATCH9] how long this program takes
     import time as _time
-    from modules.run_timing import timing as _run_timing, step_name as _step_name
+    from modules.run_timing import timing as _run_timing
     started_at, started = datetime.datetime.now(), _time.monotonic()
     p = subprocess.Popen(cmd, shell=True, env=env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     running_subprocesses.append(p)
