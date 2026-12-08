@@ -226,9 +226,8 @@ class ODMMvsTexStage(types.ODM_Stage):
                     'writeLabeling': '--write_labeling' if ortho_run else '',
                     # [PATCH19] the ground for the hidden photos (texrecon runs PATCH19 in nadir mode by itself)
                     'groundGrid': '--ground_grid="%s"' % ground_grid_file if (r['primary'] and r['nadir'] and ground_grid_file) else '',
-                    # the texrecon of PATCH19 also holds PATCH18 (texture patches packed as 16-bit, atlases written as
-                    # soon as each is full); not used yet: it is still being measured
-                    'noPatch18': '--no_patch18'
+                    # [PATCH18] texrecon packs the texture patches as 16-bit and writes each atlas as soon as it is full
+                    # (on by default; texrecon --no_patch18 switches it off): Alfonso Tabora peak 176.3 -> 134.7 GiB
                 }
 
                 mvs_tmp_dir = os.path.join(r['out_dir'], 'tmp')
@@ -252,7 +251,6 @@ class ODMMvsTexStage(types.ODM_Stage):
                         '{maskedGround} '
                         '{viewSurveys} '
                         '{groundGrid} '
-                        '{noPatch18} '
                         '{writeLabeling} '
                         '{numThreads} '
                         '{maxTextureSize} '.format(**kwargs))
