@@ -105,6 +105,7 @@ rerun_stages = {
     'orthophoto_mix_surveys': 'mvs_texturing',
     'orthophoto_keep_vehicles': 'mvs_texturing',
     'orthophoto_keep_wires': 'mvs_texturing',
+    'orthophoto_fill_wires': 'odm_orthophoto',
     'texturing_single_material': 'mvs_texturing',
     'texturing_skip_global_seam_leveling': 'mvs_texturing',
     'tiles': 'odm_dem',
@@ -656,6 +657,17 @@ def config(argv=None, parser=None):
                               'a wire there, where such a photo exists, and the ground of the orthophoto is then painted '
                               'pixel by pixel from the median of the photos without a wire there. Markings, kerbs, roofs, '
                               'shadows and GCPs lie on the surface and stay. Default: %(default)s'))
+
+    parser.add_argument('--orthophoto-fill-wires',
+                        action=StoreTrue,
+                        nargs=0,
+                        default=False,
+                        help=('[PATCH21] After the ground is painted from the photos without a wire, fill the thin light '
+                              'lines that are left (sunlit wires, 1 to 3 cm) across from the road on both sides. Only '
+                              'where the clean median of the photos shows no line there: markings, kerb lines and grates '
+                              'stay, and so do the shadows of the wires. Every filled pixel is written to '
+                              'odm_report/wire_fill.tif. Not yet on by default (being tested on whole tasks). '
+                              'Default: %(default)s'))
 
     parser.add_argument('--texturing-single-material',
                         action=StoreTrue,

@@ -316,9 +316,10 @@ def lowpass(a, mask, sigma):
 
 
 def paint(orthophoto, nvm_file, mesh_file, masks_file, ground_file, boxes_file, surveys_file, east_offset, north_offset,
-          max_angle, max_concurrency, log):
+          max_angle, max_concurrency, log, median_cache=None):
     """Paint the ground of the orthophoto (GeoTIFF, changed in place) from the clean photos. Returns a summary dict, or
-    None when it could not be done (the orthophoto is then left as it is)."""
+    None when it could not be done (the orthophoto is then left as it is). median_cache: [PATCH21] a folder the clean
+    median of every tile is kept in."""
     import rasterio
     from rasterio.windows import from_bounds, Window
     started = time.time()
@@ -366,6 +367,9 @@ def paint(orthophoto, nvm_file, mesh_file, masks_file, ground_file, boxes_file, 
                     failed.append((tx, ty, error))
                 elif result is not None:
                     col, have = result
+                    if median_cache:
+                        from modules import wire_fill
+                        wire_fill.save_median(median_cache, tx, ty, col, have)   # [PATCH21]
                     x0 = head['x_min'] + tx * wm.TILE
                     y1 = head['y_min'] + (ty + 1) * wm.TILE
                     r0 = (head['ny'] - 1 - ty) * m

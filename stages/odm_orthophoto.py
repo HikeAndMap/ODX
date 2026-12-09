@@ -1,4 +1,5 @@
 import os
+import shutil
 
 from modules import io
 from modules import log
@@ -14,6 +15,7 @@ from modules.utils import double_quote
 from modules import pseudogeo
 from modules.multispectral import get_primary_band_name
 from modules import wire_paint
+from modules import wire_fill
 from modules import vehicle_boxes
 from modules.run_timing import timing as run_timing
 
@@ -119,22 +121,41 @@ class ODMOrthoPhotoStage(types.ODM_Stage):
                 ground_file = os.path.join(undistorted, "wire_masks_ground.bin")
                 if args.orthophoto_keep_wires:
                     log.INFO("[PATCH12] orthophoto-keep-wires is set: the ground is left as texturing painted it")
+                    if args.orthophoto_fill_wires:
+                        log.INFO("[PATCH21] orthophoto-keep-wires is set: the thin light wires are left as well")
                 elif not (io.file_exists(masks_file) and io.file_exists(ground_file)):
                     log.INFO("[PATCH12] No wire masks of this run: the ground is left as texturing painted it")
                 else:
                     boxes_file = os.path.join(undistorted, "vehicle_boxes.txt")
                     if args.orthophoto_keep_vehicles or not vehicle_boxes.is_current(boxes_file, tree.opensfm_reconstruction_nvm):
                         boxes_file = None
+                    # [PATCH21] keeps PATCH12's clean median per tile, to fill the thin light wires that are left
+                    median_cache = os.path.join(tree.odm_orthophoto, "wire_median_cache") if args.orthophoto_fill_wires else None
+                    if median_cache and os.path.isdir(median_cache):
+                        shutil.rmtree(median_cache)
                     try:
                         with run_timing.measure('[PATCH12] ground pixel by pixel'):
                             wire_paint.paint(tree.odm_orthophoto_tif, tree.opensfm_reconstruction_nvm, tree.odm_25dmesh,
                                              masks_file, ground_file, boxes_file,
                                              None if args.orthophoto_mix_surveys else os.path.join(tree.odm_25dtexturing, "view_surveys.txt"),
                                              reconstruction.georef.utm_east_offset, reconstruction.georef.utm_north_offset,
-                                             args.survey_max_angle, args.max_concurrency, log)
+                                             args.survey_max_angle, args.max_concurrency, log, median_cache=median_cache)
                     except Exception as e:
                         log.WARNING("[PATCH12] Cannot paint the ground pixel by pixel, the orthophoto stays as texturing "
                                     "made it: %s" % str(e))
+                    if median_cache:
+                        try:
+                            os.makedirs(tree.odm_report, exist_ok=True)
+                            with run_timing.measure('[PATCH21] thin light wires'):
+                                wire_fill.fill(tree.odm_orthophoto_tif, ground_file, median_cache,
+                                               os.path.join(tree.odm_report, "wire_fill.tif"),
+                                               reconstruction.georef.utm_east_offset, reconstruction.georef.utm_north_offset,
+                                               args.max_concurrency, log)
+                        except Exception as e:
+                            log.WARNING("[PATCH21] Cannot fill the thin light wires, the orthophoto stays as PATCH12 made "
+                                        "it: %s" % str(e))
+                        finally:
+                            shutil.rmtree(median_cache, ignore_errors=True)
 
             # Create georeferenced GeoTiff
             if reconstruction.is_georeferenced():
