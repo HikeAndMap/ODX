@@ -1,4 +1,4 @@
-import os, shutil
+import os, shutil, sys
 
 from modules import log
 from modules import io
@@ -146,6 +146,9 @@ class ODMMvsTexStage(types.ODM_Stage):
             except Exception as e:
                 log.WARNING("[PATCH19] Cannot make the ground grid (%s): only faces within 30 deg of level lose the photos a roof hides" % str(e))
                 ground_grid_file = None
+        env_vars = {}
+        if sys.platform == 'win32':
+            env_vars['MIMALLOC_PURGE_DECOMMITS'] = '0'
 
         for r in nonloc.runs:
             if not io.dir_exists(r['out_dir']):
@@ -253,7 +256,7 @@ class ODMMvsTexStage(types.ODM_Stage):
                         '{groundGrid} '
                         '{writeLabeling} '
                         '{numThreads} '
-                        '{maxTextureSize} '.format(**kwargs))
+                        '{maxTextureSize} '.format(**kwargs), env_vars=env_vars)
 
                 # [PATCH10] which survey, day and flight painted which ground: odm_report/orthophoto_sources.gpkg
                 if ortho_run:

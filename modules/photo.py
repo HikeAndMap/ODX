@@ -14,7 +14,7 @@ import xmltodict as x2d
 from modules import get_image_size
 from xml.parsers.expat import ExpatError
 from opensfm.sensors import sensor_data
-from opensfm.geo import ecef_from_lla
+from opensfm.geo import opk_from_ypr
 
 projections = ['perspective', 'fisheye', 'fisheye_opencv', 'brown', 'dual', 'equirectangular', 'spherical']
 
@@ -100,8 +100,11 @@ class GPSRefMock:
 # camera as (yaw + 180, 180 - pitch, roll - 180). ODX took the yaw from the AIRCRAFT (FlightYawDegree) and the pitch and roll from
 # the gimbal, so it combined a yaw with a roll of 180 and made the camera look straight UP (omega 180). The photos of such an
 # aircraft were started upside down, and a survey of them without GCP marks folded away from the others (Burnham Park, 2026-11).
-# Such a photo now gets the turned pitch and roll (roll within -90..90) with the gimbal's own yaw + 180 - which is the aircraft's
+# Such a photo got the turned pitch and roll (roll within -90..90) with the gimbal's own yaw + 180 - which is the aircraft's
 # yaw within a degree on the Matrice 4E. Mavic, Mini and Phantom write roll 0 and are not touched.
+# Since upstream 9a081ec7 (2026-11-30) ODX reads the gimbal's own yaw, pitch and roll and OpenSfM's opk_from_ypr turns the
+# whole rotation, which gives the same omega, phi and kappa for both forms: the photo is no longer turned, only noted
+# (gimbal_roll_flipped, in images.json).
 def normalize_dji_gimbal(pitch, roll):
     """
     :param pitch DJI gimbal pitch in degrees (-90 = straight down)
@@ -170,6 +173,7 @@ class ODM_Photo:
         self.yaw = None
         self.pitch = None
         self.roll = None
+        self.pitch_offset = False
         self.omega = None
         self.phi = None
         self.kappa = None
@@ -222,6 +226,7 @@ class ODM_Photo:
             self.yaw = geo_entry.yaw 
             self.pitch = geo_entry.pitch
             self.roll = geo_entry.roll
+            self.pitch_offset = False
             self.dls_yaw = geo_entry.yaw
             self.dls_pitch = geo_entry.pitch
             self.dls_roll = geo_entry.roll
@@ -507,10 +512,7 @@ class ODM_Photo:
                         if camera_projection in projections:
                             self.camera_projection = camera_projection
 
-                    # OPK
-                    self.set_attr_from_xmp_tag('yaw', xtags, ['@drone-dji:FlightYawDegree', 'drone-dji:FlightYawDegree', '@Camera:Yaw', 'Camera:Yaw'], float)
-                    self.set_attr_from_xmp_tag('pitch', xtags, ['@drone-dji:GimbalPitchDegree', 'drone-dji:GimbalPitchDegree', '@Camera:Pitch', 'Camera:Pitch'], float)
-                    self.set_attr_from_xmp_tag('roll', xtags, ['@drone-dji:GimbalRollDegree', 'drone-dji:GimbalRollDegree', '@Camera:Roll', 'Camera:Roll'], float)
+                    self.set_ypr_from_xmp(xtags)
                     self.set_attr_from_xmp_tag('gimbal_yaw', xtags, ['@drone-dji:GimbalYawDegree', 'drone-dji:GimbalYawDegree'], float) # [PATCH14]
 
                 except Exception as e:
@@ -530,25 +532,13 @@ class ODM_Photo:
             if self.gps_z_stddev is not None:
                 self.gps_z_stddev *= 2.0
 
-            # Normalize YPR conventions (assuming nadir camera)
-            # Yaw: 0 --> top of image points north
-            # Yaw: 90 --> top of image points east
-            # Yaw: 270 --> top of image points west
-            # Pitch: 0 --> nadir camera
-            # Pitch: 90 --> camera is looking forward
-            # Roll: 0 (assuming gimbal)
-            if self.has_ypr():
-                if self.camera_make.lower() in ['dji', 'hasselblad']:
-                    # [PATCH14] a gimbal written as roll +-180 (Matrice 4E: straight down = pitch -90, roll 180, gimbal yaw = aircraft
-                    # yaw + 180) is the same camera as roll 0 with the gimbal's yaw + 180 (see normalize_dji_gimbal)
-                    self.pitch, self.roll, self.gimbal_roll_flipped = normalize_dji_gimbal(self.pitch, self.roll)
-                    if self.gimbal_roll_flipped and self.gimbal_yaw is not None:
-                        self.yaw = normalize_degrees(self.gimbal_yaw + 180.0) # the turned form belongs to the gimbal's yaw + 180
-                    self.pitch = 90 + self.pitch
+            # [PATCH14] a DJI gimbal written as roll +-180 (Matrice 4E: straight down = pitch -90, roll 180, gimbal yaw = aircraft yaw
+            # + 180) is only noted now: the angles are the gimbal's own (set_ypr_from_xmp, upstream 9a081ec7) and OpenSfM's
+            # opk_from_ypr does the whole rotation, which makes that form the same camera as roll 0 with the yaw + 180 (checked:
+            # equal omega, phi, kappa). Before, the aircraft's yaw was used with the gimbal's pitch and roll, so it had to be turned.
+            if self.has_ypr() and self.pitch_offset and self.camera_make.lower() in ['dji', 'hasselblad']:
+                _, _, self.gimbal_roll_flipped = normalize_dji_gimbal(self.pitch, self.roll)
 
-                if self.camera_make.lower() == 'sensefly':
-                    self.roll *= -1
-        
         # Special case band handling for AeroVironment Quantix images
         # for some reason, they don't store band information in EXIFs
         if self.camera_make.lower() == 'aerovironment' and \
@@ -962,58 +952,46 @@ class ODM_Photo:
         return self.latitude is not None and \
             self.longitude is not None
     
+    def set_ypr_from_xmp(self, xtags):
+        gimbal = ['drone-dji:GimbalYawDegree', 'drone-dji:GimbalPitchDegree', 'drone-dji:GimbalRollDegree']
+        flight = ['drone-dji:FlightYawDegree', 'drone-dji:FlightPitchDegree', 'drone-dji:FlightRollDegree']
+        camera = ['Camera:Yaw', 'Camera:Pitch', 'Camera:Roll']
+
+        camera_id = "%s %s" % (self.camera_make.strip().lower(), self.camera_model.strip().lower())
+        if camera_id in ['dji fc7303', 'dji fc3682']:
+            tag_sets = [(flight, False)]
+        elif camera_id == 'dji fc7203':
+            tag_sets = [([flight[0], gimbal[1], gimbal[2]], True)]
+        else:
+            tag_sets = [(gimbal, True), (flight, True), (camera, False)]
+
+        try:
+            for names, pitch_offset in tag_sets:
+                values = [self.get_xmp_tag(xtags, ['@' + n, n]) for n in names]
+                if all(v is not None for v in values):
+                    self.yaw, self.pitch, self.roll = [float(v) for v in values]
+                    self.pitch_offset = pitch_offset
+                    return
+        except Exception as e:
+            log.WARNING("Invalid yaw/pitch/roll tags in %s: %s" % (self.filename, str(e)))
+
+    def pitch_from_nadir(self):
+        # Degrees away from "straight down"
+        if self.pitch is None:
+            return None
+        return 90 + self.pitch if self.pitch_offset else self.pitch
+
     def compute_opk(self):
         if self.has_ypr() and self.has_geo():
-            y, p, r = math.radians(self.yaw), math.radians(self.pitch), math.radians(self.roll)
-
-            # Ref: New Calibration and Computing Method for Direct 
-            # Georeferencing of Image and Scanner Data Using the 
-            # Position and Angular Data of an Hybrid Inertial Navigation System 
-            # by Manfred Bäumker
-
-            # YPR rotation matrix
-            cnb = np.array([[ math.cos(y) * math.cos(p), math.cos(y) * math.sin(p) * math.sin(r) - math.sin(y) * math.cos(r), math.cos(y) * math.sin(p) * math.cos(r) + math.sin(y) * math.sin(r)],
-                            [ math.sin(y) * math.cos(p), math.sin(y) * math.sin(p) * math.sin(r) + math.cos(y) * math.cos(r), math.sin(y) * math.sin(p) * math.cos(r) - math.cos(y) * math.sin(r)],
-                            [ -math.sin(p), math.cos(p) * math.sin(r), math.cos(p) * math.cos(r)],
-                           ])
-
-            # Convert between image and body coordinates
-            # Top of image pixels point to flying direction
-            # and camera is looking down.
-            # We might need to change this if we want different
-            # camera mount orientations (e.g. backward or sideways)
-
-            # (Swap X/Y, flip Z)
-            cbb = np.array([[0, 1, 0],
-                            [1, 0, 0],
-                            [0, 0, -1]])
-            
-            delta = 1e-7
-            
             alt = self.altitude if self.altitude is not None else 0.0
-            p1 = np.array(ecef_from_lla(self.latitude + delta, self.longitude, alt))
-            p2 = np.array(ecef_from_lla(self.latitude - delta, self.longitude, alt))
-            xnp = p1 - p2
-            m = np.linalg.norm(xnp)
-            
-            if m == 0:
+            opk = opk_from_ypr(self.latitude, self.longitude, alt, self.yaw, self.pitch, self.roll, self.pitch_offset)
+            if opk is None:
                 log.WARNING("Cannot compute OPK angles, divider = 0")
                 return
-            
-            # Unit vector pointing north
-            xnp /= m
 
-            znp = np.array([0, 0, -1]).T
-            ynp = np.cross(znp, xnp)
-
-            cen = np.array([xnp, ynp, znp]).T
-
-            # OPK rotation matrix
-            ceb = cen.dot(cnb).dot(cbb)
-
-            self.omega = math.degrees(math.atan2(-ceb[1][2], ceb[2][2]))
-            self.phi = math.degrees(math.asin(ceb[0][2]))
-            self.kappa = math.degrees(math.atan2(-ceb[0][1], ceb[0][0]))
+            self.omega = opk['omega']
+            self.phi = opk['phi']
+            self.kappa = opk['kappa']
 
     def get_capture_megapixels(self):
         if self.exif_width is not None and self.exif_height is not None:
